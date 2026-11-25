@@ -39,6 +39,41 @@ To set up the game, clone this repository and install the dependencies. Be sure 
 pip install -r requirements.txt
 ```
 
+<<<<<<< HEAD
+=======
+## Team collaboration
+
+Use a private shared repository and give each teammate write access. Each teammate
+should clone the shared repository and follow the setup instructions above:
+
+```bash
+git clone https://github.com/AJT1202/comp-424-final-project-group-75.git
+cd comp-424-final-project-group-75
+```
+
+Start each change from the latest `main` and use a branch for your work:
+
+```bash
+git switch main
+git pull --ff-only
+git switch -c your-name/short-description
+```
+
+After making and checking your changes, commit the files you changed and push
+your branch. For example, when updating the student agent:
+
+```bash
+git add agents/student_agent.py
+git commit -m "Describe your change"
+git push -u origin HEAD
+```
+
+Open a pull request into `main` so a teammate can review the change before it is
+merged. Keep virtual environments, generated files, and credentials out of Git;
+the `.gitignore` covers common local files. Follow the submission rules below
+when editing the agent and preparing the final submission.
+
+>>>>>>> origin/main
 ## What's in this repository
 
 You edit only `agents/student_agent.py`. We grade your agent with our own copy of every other file, not yours.
@@ -355,7 +390,11 @@ code but never assign them. If any value changes, we will post an announcement o
 
 **Can I test with a longer time limit?** Yes. Add `--soft_limit` to the simulator, for example
 `--soft_limit 5`. The grading command and the tournament use 2 s, so your agent must return every `step()`
+<<<<<<< HEAD
 within 2 s. 
+=======
+within 2 s.
+>>>>>>> origin/main
 
 **Why did I get a strike?** Your `step()` did one of these:
 - took more than 2 s (shown as `soft_timeout`);
