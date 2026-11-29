@@ -1,37 +1,73 @@
-<<<<<<< HEAD
-"""Student agent using Alpha-Beta search with line and threat evaluation."""
-from __future__ import annotations
-
-import time
-=======
 """A helper-based, iterative-deepening minimax agent for Goblet Gobblers."""
 
 import math
 import time
 
->>>>>>> origin/main
 import numpy as np
 
 import constants
 from agents.agent import Agent
-<<<<<<< HEAD
-from helpers import (Move, LINES, get_valid_moves, execute_move, check_winner,
-                     has_line, copy_state, top_view)
+from helpers import (LINES, Move, check_endgame, copy_state, execute_move, get_valid_moves,
+                     top_view)
 from store import register_agent
 
-WIN_SCORE = 1_000_000
+
+# Scores for zero, one, two, ... pieces of one side on a line the opponent does not hold.
 LINE_WEIGHTS = {
     3: (0, 10, 100),
     4: (0, 1, 10, 100),
 }
-THREAT_WEIGHT = 250
-FORK_BONUS = 600
-UNSTOPPABLE_BONUS = 1500
-TURN_THREAT_BONUS = 800
+THREAT_WEIGHT = 250  # Per line where one more piece completes a win.
+FORK_BONUS = 600  # Two or more such threats at once.
+UNSTOPPABLE_BONUS = 1500  # We can finish the line with a large piece the opponent cannot answer.
+TURN_THREAT_BONUS = 800  # The side to move can act on its threat first.
+# A nonterminal evaluation stays below 10 lines * (100 + 250 + 1500) + 600 + 800 < 20,000
+# per side, so terminal scores sit far outside any heuristic value.
+WIN_SCORE = 1_000_000
+# Leave room to finish the current helper call and return to the referee.
+TIME_MARGIN_SECONDS = 0.30
 
 
-class _SearchTimeout(Exception):
-    """Raised when the per-move time budget expires."""
+class SearchTimeout(Exception):
+    """Unwind an unfinished search iteration when the turn's deadline is reached."""
+
+
+def _tops(board: np.ndarray) -> tuple[list, list]:
+    """Return top_view(board) as nested Python lists, which are faster to index in loops."""
+    owners, sizes = top_view(board)
+    return owners.tolist(), sizes.tolist()
+
+
+def _has_line(owners: list, player: int) -> bool:
+    """Return True if player owns every cell of a winning line (helpers.has_line on lists)."""
+    for line in LINES[constants.WIN_LENGTH]:
+        for r, c in line:
+            if owners[r][c] != player:
+                break
+        else:
+            return True
+    return False
+
+
+def _can_move(owners: list, sizes: list, reserves: np.ndarray, player: int) -> bool:
+    """Return True if player has any legal move with board moves enabled.
+
+    Equivalent to bool(get_valid_moves(...)) but stops at the first move found.
+    A placement fits wherever the top is smaller; a top piece can move to
+    any other cell whose top is smaller. The obstacle has size -1 and is excluded.
+    """
+    largest_reserve = max((s for s in (constants.SMALL, constants.MEDIUM, constants.LARGE)
+                           if reserves[player, s] > 0), default=-1)
+    largest_top = max((sizes[r][c] for r in range(constants.BOARD_SIZE)
+                       for c in range(constants.BOARD_SIZE) if owners[r][c] == player), default=-1)
+    for r in range(constants.BOARD_SIZE):
+        for c in range(constants.BOARD_SIZE):
+            if owners[r][c] == constants.OBSTACLE:
+                continue
+            # A cell smaller than our largest top is never that top's own cell.
+            if sizes[r][c] < largest_reserve or sizes[r][c] < largest_top:
+                return True
+    return False
 
 
 def _under_owner(board: np.ndarray, r: int, c: int, top_size: int) -> int:
@@ -43,9 +79,13 @@ def _under_owner(board: np.ndarray, r: int, c: int, top_size: int) -> int:
     return constants.EMPTY
 
 
-def _max_usable_size(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
+def _max_usable_size(board: np.ndarray, owners: list, sizes: list,
                      reserves: np.ndarray, side: int, target_r: int, target_c: int) -> int:
-    """Return the largest piece size `side` can safely put on (target_r, target_c), or -1."""
+    """Return the largest piece size `side` can safely put on (target_r, target_c), or -1.
+
+    owners and sizes are the nested lists from _tops. owners is changed
+    temporarily while a lift is simulated and restored before returning.
+    """
     # Check reserves first (placements never uncover a piece).
     for s in (constants.LARGE, constants.MEDIUM, constants.SMALL):
         if reserves[side, s] > 0:
@@ -57,23 +97,23 @@ def _max_usable_size(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
     # Check movable top pieces on the board that do not uncover an opponent line.
     opp = 3 - side
     best = -1
-    orig_target_owner = owners[target_r, target_c]
+    orig_target_owner = owners[target_r][target_c]
 
     for r in range(constants.BOARD_SIZE):
         for c in range(constants.BOARD_SIZE):
-            if (r, c) == (target_r, target_c) or owners[r, c] != side:
+            if (r, c) == (target_r, target_c) or owners[r][c] != side:
                 continue
-            s = int(sizes[r, c])
+            s = sizes[r][c]
             if s <= best:
                 continue
 
             # Temporarily simulate lifting (r, c) and covering (target_r, target_c).
-            orig_src_owner = owners[r, c]
-            owners[r, c] = _under_owner(board, r, c, s)
-            owners[target_r, target_c] = side
-            safe = not has_line(owners, opp)
-            owners[r, c] = orig_src_owner
-            owners[target_r, target_c] = orig_target_owner
+            orig_src_owner = owners[r][c]
+            owners[r][c] = _under_owner(board, r, c, s)
+            owners[target_r][target_c] = side
+            safe = not _has_line(owners, opp)
+            owners[r][c] = orig_src_owner
+            owners[target_r][target_c] = orig_target_owner
 
             if safe:
                 best = s
@@ -82,7 +122,7 @@ def _max_usable_size(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
     return best
 
 
-def _side_features(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
+def _side_features(board: np.ndarray, owners: list, sizes: list,
                    reserves: np.ndarray, side: int, lines: tuple, win_len: int) -> tuple[int, int]:
     """Compute (line_score, threat_score) for `side`."""
     opp = 3 - side
@@ -98,7 +138,7 @@ def _side_features(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
         open_cell = None
 
         for r, c in line:
-            owner = owners[r, c]
+            owner = owners[r][c]
             if owner == constants.OBSTACLE:
                 blocked = True
                 break
@@ -119,7 +159,7 @@ def _side_features(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
         # Option 2: Threat detection when holding (win_len - 1) squares of the line.
         if my_count == win_len - 1 and open_cell is not None:
             tr, tc = open_cell
-            target_size = int(sizes[tr, tc])
+            target_size = sizes[tr][tc]
             if target_size < constants.LARGE:
                 my_max = _max_usable_size(board, owners, sizes, reserves, side, tr, tc)
                 if my_max > target_size:
@@ -137,11 +177,14 @@ def _side_features(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
 
 
 def evaluate(board: np.ndarray, reserves: np.ndarray, player: int, opponent: int,
-             turn_player: int) -> int:
-    """Return a symmetric heuristic score from `player`'s perspective."""
+             turn_player: int, tops: tuple[list, list] | None = None) -> int:
+    """Return a symmetric heuristic score from `player`'s perspective.
+
+    tops is (owners, sizes) from _tops(board) when the caller already has it.
+    """
     win_len = constants.WIN_LENGTH
     lines = LINES[win_len]
-    owners, sizes = top_view(board)
+    owners, sizes = tops if tops is not None else _tops(board)
 
     my_lines, my_threats = _side_features(board, owners, sizes, reserves, player, lines, win_len)
     opp_lines, opp_threats = _side_features(board, owners, sizes, reserves, opponent, lines, win_len)
@@ -152,22 +195,6 @@ def evaluate(board: np.ndarray, reserves: np.ndarray, player: int, opponent: int
         opp_threats += TURN_THREAT_BONUS
 
     return (my_lines + my_threats) - (opp_lines + opp_threats)
-=======
-from helpers import LINES, Move, check_endgame, copy_state, execute_move, get_valid_moves, top_view
-from store import register_agent
-
-
-# Scores for zero, one, two, and three visible pieces on a nonterminal line.
-# Increasing increments favor concentrating pieces along the same line.
-LINE_WEIGHTS = (0, 1, 4, 12)
-# Even the 24 possible three-cell lines together contribute at most 24 * 12.
-WIN_SCORE = 1000
-# Leave room to finish the current helper call and return to the referee.
-TIME_MARGIN_SECONDS = 0.30
-
-
-class SearchTimeout(Exception):
-    """Unwind an unfinished search iteration when the turn's deadline is reached."""
 
 
 def _after_move(
@@ -181,127 +208,10 @@ def _after_move(
     child_board, child_reserves = copy_state(board, reserves)
     execute_move(child_board, child_reserves, player, move)
     return child_board, child_reserves
->>>>>>> origin/main
 
 
 @register_agent("student_agent")
 class StudentAgent(Agent):
-<<<<<<< HEAD
-    """Minimax agent with Alpha-Beta pruning and iterative deepening."""
-
-    def __init__(self):
-        super().__init__()
-        self.name = "StudentAgent"
-        self._nodes = 0
-
-    def _alphabeta(self, board: np.ndarray, reserves: np.ndarray, depth: int,
-                  alpha: int, beta: int, maximizing: bool, player: int, opponent: int,
-                  ply: int, deadline: float) -> int:
-        self._nodes += 1
-        if (self._nodes & 127) == 0 and time.perf_counter() >= deadline:
-            raise _SearchTimeout
-
-        last_mover = opponent if maximizing else player
-        winner = check_winner(board, last_mover)
-        if winner == player:
-            return WIN_SCORE - ply
-        if winner == opponent:
-            return -WIN_SCORE + ply
-        if ply >= constants.MAX_PLIES:
-            return 0
-
-        turn_player = player if maximizing else opponent
-        if depth == 0:
-            return evaluate(board, reserves, player, opponent, turn_player)
-
-        moves = get_valid_moves(board, reserves, turn_player)
-        if not moves:
-            if constants.ALLOW_MOVES:
-                return -WIN_SCORE + ply if maximizing else WIN_SCORE - ply
-            other = 3 - turn_player
-            if not get_valid_moves(board, reserves, other):
-                return 0
-            return self._alphabeta(board, reserves, depth - 1, alpha, beta,
-                                   not maximizing, player, opponent, ply + 1, deadline)
-
-        # Search placements and larger pieces first for better pruning.
-        moves.sort(key=lambda m: (m.src is not None, -m.size))
-
-        if maximizing:
-            best = -WIN_SCORE * 2
-            for mv in moves:
-                b2, r2 = copy_state(board, reserves)
-                execute_move(b2, r2, turn_player, mv)
-                val = self._alphabeta(b2, r2, depth - 1, alpha, beta,
-                                      False, player, opponent, ply + 1, deadline)
-                if val > best:
-                    best = val
-                if best > alpha:
-                    alpha = best
-                if alpha >= beta:
-                    break
-            return best
-        else:
-            best = WIN_SCORE * 2
-            for mv in moves:
-                b2, r2 = copy_state(board, reserves)
-                execute_move(b2, r2, turn_player, mv)
-                val = self._alphabeta(b2, r2, depth - 1, alpha, beta,
-                                      True, player, opponent, ply + 1, deadline)
-                if val < best:
-                    best = val
-                if best < beta:
-                    beta = best
-                if alpha >= beta:
-                    break
-            return best
-
-    def step(self, board: np.ndarray, reserves: np.ndarray, player: int, opponent: int) -> Move:
-        """Choose the best Move within STEP_TIME_LIMIT using iterative deepening."""
-        deadline = time.perf_counter() + constants.STEP_TIME_LIMIT - 0.15
-        moves = get_valid_moves(board, reserves, player)
-        if len(moves) == 1:
-            return moves[0]
-
-        moves.sort(key=lambda m: (m.src is not None, -m.size))
-        best_move = moves[0]
-        self._nodes = 0
-
-        # Estimate current ply from pieces already on the board.
-        pieces_on_board = int(np.count_nonzero((board == constants.PLAYER_1) | (board == constants.PLAYER_2)))
-        ply = pieces_on_board
-
-        for depth in range(1, 7):
-            if time.perf_counter() >= deadline:
-                break
-            try:
-                alpha = -WIN_SCORE * 2
-                beta = WIN_SCORE * 2
-                current_best = moves[0]
-                best_val = -WIN_SCORE * 2
-
-                for mv in moves:
-                    b2, r2 = copy_state(board, reserves)
-                    execute_move(b2, r2, player, mv)
-                    val = self._alphabeta(b2, r2, depth - 1, alpha, beta,
-                                          False, player, opponent, ply + 1, deadline)
-                    if val > best_val:
-                        best_val = val
-                        current_best = mv
-                    if best_val > alpha:
-                        alpha = best_val
-
-                best_move = current_best
-                # Put the best move from this depth first for the next iteration.
-                moves.remove(best_move)
-                moves.insert(0, best_move)
-                if best_val >= WIN_SCORE - 100:
-                    break
-            except _SearchTimeout:
-                break
-
-        return best_move
-=======
     """Search from the current seat's perspective. Higher scores favor that seat."""
 
     def __init__(self) -> None:
@@ -310,6 +220,9 @@ class StudentAgent(Agent):
         self.name = "StudentAgent"  # Display name for the lifetime of this instance.
         self._turns_played = 0  # Number of earlier step calls in this game.
         self._deadline = 0.0  # Absolute perf_counter time, reset at the start of each step.
+        self._root_ply = 0  # Absolute ply of the current turn's root.
+        self._killers: list[tuple[Move, ...]] = [()] * (constants.MAX_PLIES + 1)
+        self._history: dict[tuple[int, Move], int] = {}
 
     def step(self, board: np.ndarray, reserves: np.ndarray, player: int, opponent: int) -> Move:
         """Choose a legal Move for player against opponent (the two seat numbers).
@@ -323,20 +236,30 @@ class StudentAgent(Agent):
         # there are no passes, so seat 1 plays even plies and seat 2 odd plies.
         ply = 2 * self._turns_played + player - 1
         self._turns_played += 1
+        # Cutoff hints describe this turn's tree; start each turn without them.
+        self._root_ply = ply
+        self._killers = [()] * (constants.MAX_PLIES + 1)
+        self._history = {}
         moves = get_valid_moves(board, reserves, player)
         committed_move = moves[0]
+        ordered_moves = moves  # Depth one searches in helper order.
 
         # Depth counts plies ahead, including our proposed move. Looking past
         # the game's ply cap cannot reveal a different outcome.
         for depth in range(1, constants.MAX_PLIES - ply + 1):
             try:
-                move, score = self._search_root(board, reserves, player, opponent, moves, depth, ply)
+                move, score = self._search_root(board, reserves, player, opponent,
+                                                ordered_moves, depth, ply)
             except SearchTimeout:
                 # Keep the last completed choice, or the fallback if depth one expired.
                 break
             committed_move = move
             if abs(score) == WIN_SCORE:
                 break  # Only terminal positions can establish a forced win or loss.
+            # Search the completed depth's choice first next time. It usually stays
+            # strong, so its score becomes alpha early and later root moves prune
+            # sooner. Every other move keeps its helper order and is searched once.
+            ordered_moves = [move] + [m for m in moves if m != move]
         return committed_move
 
     def _search_root(
@@ -376,22 +299,45 @@ class StudentAgent(Agent):
         Reads the given arrays and raises SearchTimeout if the deadline expires.
         """
         self._check_time()
-        # The helper judges the complete move, including any uncovered piece.
-        # Check even at depth zero so a winning final ply takes priority over a draw.
-        over, winner, _ = check_endgame(board, reserves, player_to_move, ply)
-        if over:
-            if winner == 0:
+        if not constants.ALLOW_MOVES:
+            # Placement-only games can pass or end exhausted; keep the helper's rules.
+            over, winner, _ = check_endgame(board, reserves, player_to_move, ply)
+            if over:
+                return 0 if winner == 0 else (WIN_SCORE if winner == root_player else -WIN_SCORE)
+            tops = None
+        else:
+            # The same checks as check_endgame, in its order, sharing one top view and
+            # generating no move list at a leaf. Check even at depth zero so a winning
+            # final ply takes priority over a draw. The side to move wins first if the
+            # last move uncovered its line.
+            tops = _tops(board)
+            for side in (player_to_move, 3 - player_to_move):
+                if _has_line(tops[0], side):
+                    return WIN_SCORE if side == root_player else -WIN_SCORE
+            if ply >= constants.MAX_PLIES:
                 return 0
-            return WIN_SCORE if winner == root_player else -WIN_SCORE
+            if depth == 0 and not _can_move(*tops, reserves, player_to_move):
+                return -WIN_SCORE if player_to_move == root_player else WIN_SCORE
         if depth == 0:
-            return self._evaluate(board, root_player)
+            return self._evaluate(board, reserves, player_to_move, root_player, tops)
 
         next_player = 3 - player_to_move
         moves = get_valid_moves(board, reserves, player_to_move)
         if not moves:
+            if constants.ALLOW_MOVES:
+                return -WIN_SCORE if player_to_move == root_player else WIN_SCORE
             # Only placement-only games can continue with a forced pass.
             return self._minimax(board, reserves, next_player, root_player,
                                  depth - 1, ply + 1, alpha, beta)
+
+        # Try the moves that recently refuted a sibling at this distance from the
+        # root first (killers), then moves with more cutoffs this turn (history).
+        # The sort is stable, so ties keep helper order. Order never changes the
+        # minimax value, only how soon alpha-beta can stop.
+        distance = ply - self._root_ply
+        killers = self._killers[distance]
+        history = self._history
+        moves.sort(key=lambda m: (m not in killers, -history.get((player_to_move, m), 0)))
 
         maximizing = player_to_move == root_player
         best_score = -math.inf if maximizing else math.inf
@@ -407,29 +353,28 @@ class StudentAgent(Agent):
                 best_score = min(best_score, score)
                 beta = min(beta, best_score)
             if alpha >= beta:
-                break  # An ancestor already has an alternative at least this good.
+                # An ancestor already has an alternative at least this good.
+                if move not in killers:
+                    self._killers[distance] = (move,) + killers[:1]
+                key = (player_to_move, move)
+                history[key] = history.get(key, 0) + depth * depth
+                break
         return best_score
 
-    def _evaluate(self, board: np.ndarray, root_player: int) -> int:
-        """Estimate a nonterminal board by visible line progress for root_player.
+    def _evaluate(
+        self, board: np.ndarray, reserves: np.ndarray, player_to_move: int, root_player: int,
+        tops: tuple[list, list] | None = None,
+    ) -> int:
+        """Estimate a nonterminal position for root_player with player_to_move acting next.
 
-        Add our count's weight and subtract the opponent's on each usable
-        line. Mixed lines still matter because a piece can be covered later.
-        Only the obstacle permanently rules out a line. Reads board without
-        changing it. Terminal lines have already been handled by check_endgame.
+        Delegates to Person 1's line and threat evaluator. The threat terms
+        read reserves and favor the side to move. tops is the node's (owners,
+        sizes) lists when _minimax already has them. Reads the arrays without
+        changing them. Terminal positions have already been handled.
         """
-        owners, _ = top_view(board)
-        opponent = 3 - root_player
-        score = 0
-        for line in LINES[constants.WIN_LENGTH]:
-            visible = [owners[cell] for cell in line]
-            if constants.OBSTACLE in visible:
-                continue
-            score += LINE_WEIGHTS[visible.count(root_player)] - LINE_WEIGHTS[visible.count(opponent)]
-        return score
+        return evaluate(board, reserves, root_player, 3 - root_player, player_to_move, tops)
 
     def _check_time(self) -> None:
         """Raise SearchTimeout at the current turn's deadline, otherwise return normally."""
         if time.perf_counter() >= self._deadline:
             raise SearchTimeout
->>>>>>> origin/main
