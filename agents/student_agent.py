@@ -21,7 +21,7 @@ LINE_WEIGHTS = {
     3: (0, 10, 100),
     4: (0, 1, 10, 100),
 }
-THREAT_WEIGHT = 250
+THREAT_WEIGHT = 250 
 FORK_BONUS = 600
 UNSTOPPABLE_BONUS = 1500
 TURN_THREAT_BONUS = 800
@@ -64,6 +64,7 @@ def _max_usable_size(board: np.ndarray, owners: np.ndarray, sizes: np.ndarray,
             if s <= best:
                 continue
 
+            #Check if we can move (r, c) to (target_r, target_c) without uncovering an opponent line.
             # Temporarily simulate lifting (r, c) and covering (target_r, target_c).
             orig_src_owner = owners[r, c]
             owners[r, c] = _under_owner(board, r, c, s)
