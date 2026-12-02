@@ -129,7 +129,7 @@ def _side_features(board: np.ndarray, owners: list, sizes: list,
     weights = LINE_WEIGHTS[win_len]
     line_score = 0
     threat_score = 0
-    threats = 0
+    threat_targets = set()
 
     for line in lines:
         my_count = 0
@@ -163,14 +163,15 @@ def _side_features(board: np.ndarray, owners: list, sizes: list,
             if target_size < constants.LARGE:
                 my_max = _max_usable_size(board, owners, sizes, reserves, side, tr, tc)
                 if my_max > target_size:
-                    threats += 1
+                    threat_targets.add((tr, tc))
                     threat_score += THREAT_WEIGHT
                     if my_max == constants.LARGE:
                         opp_max = _max_usable_size(board, owners, sizes, reserves, opp, tr, tc)
                         if opp_max < constants.LARGE:
                             threat_score += UNSTOPPABLE_BONUS
 
-    if threats >= 2:
+    # A fork needs two different squares the opponent must defend.
+    if len(threat_targets) >= 2:
         threat_score += FORK_BONUS
 
     return line_score, threat_score
