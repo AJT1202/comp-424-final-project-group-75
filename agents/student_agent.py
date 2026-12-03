@@ -15,16 +15,35 @@ from helpers import (
 )
 from store import register_agent
 
-#Evaluator weights
+#v13: evaluator weights (Options 1-5) from transposition-table lines 14-41
+# Option 1: Weighted line counting (~70% primary decision driver with Option 2)
 LINE_WEIGHTS = {
-    3: (0, 10, 100),
-    4: (0, 1, 10, 100),
+    3: (0, 25, 180),
+    4: (0, 8, 40, 180),
 }
-#threat bonuses
-THREAT_WEIGHT = 250
-FORK_BONUS = 600
-UNSTOPPABLE_BONUS = 1500
-TURN_THREAT_BONUS = 800
+
+# Option 2: Threat-based evaluation
+THREAT_WEIGHT = 380
+FORK_BONUS = 900
+UNSTOPPABLE_BONUS = 1800
+TURN_THREAT_BONUS = 1000
+
+# Option 3: Material, piece safety, reserves, and buried pieces (~30% tie-breaker with Options 4-5)
+TOP_PIECE_WEIGHTS = (2, 5, 10)
+SCARCE_TOP_BONUS = (1, 2, 3)
+VULNERABLE_PENALTY = 2
+RESERVE_LARGE_WEIGHT = 4
+RESERVE_MEDIUM_WEIGHT = 1
+SCARCE_LARGE_BONUS = 1
+BURIED_PIECE_PENALTY = (1, 2, 4)
+
+# Option 4: Pinned / stuck pieces (uncovering rule)
+HARD_PIN_PENALTY = 90
+SOFT_PIN_PENALTY = 10
+GUARD_PIN_PENALTY = 0
+
+# Option 5: Positional square weights
+POSITION_WEIGHT = 2
 WIN_SCORE = 1_000_000 #score for win/loss position, needs to be larger than anything the evaluator can give
 TIME_MARGIN_SECONDS = 0.30 #stop searching at 1.70 secs
 
@@ -86,23 +105,67 @@ def _can_move(owners: list, sizes: list, reserves: np.ndarray, player: int) -> b
     return False
 
 
+#v13: from Ethan lines 55-348, his whole evaluator copied as is (except the v12 fork fix)
+def _compute_square_weights(board: np.ndarray, lines: tuple) -> list[list[int]]:
+    """Count how many obstacle-free winning lines pass through each square."""
+    n = constants.BOARD_SIZE
+    weights = [[0] * n for _ in range(n)]
+    for line in lines:
+        if any(board[r, c, 0] == constants.OBSTACLE for r, c in line):
+            continue
+        for r, c in line:
+            weights[r][c] += 1
+    return weights
+
+
+def _compute_cell_lines(board: np.ndarray, lines: tuple) -> list[list[tuple]]:
+    """Map each cell (r, c) to the tuple of obstacle-free lines passing through it."""
+    n = constants.BOARD_SIZE
+    cell_lines = [[[] for _ in range(n)] for _ in range(n)]
+    for line in lines:
+        if any(board[r, c, 0] == constants.OBSTACLE for r, c in line):
+            continue
+        for r, c in line:
+            cell_lines[r][c].append(line)
+    return [[tuple(cell_lines[r][c]) for c in range(n)] for r in range(n)]
+
+
+def _find_removed_size(board: np.ndarray, reserves: np.ndarray, player: int) -> int:
+    """Identify which piece size (0, 1, or 2) had 1 piece removed at game start."""
+    for s in range(constants.NUM_SIZES):
+        on_board = int(np.count_nonzero(board[:, :, s] == player))
+        if on_board + int(reserves[player, s]) < constants.INITIAL_RESERVE[s]:
+            return s
+    return -1
+
+
 def _under_owner(board: np.ndarray, r: int, c: int, top_size: int) -> int:
-    stack = board[r, c]
+    """Return the owner of the piece directly beneath `top_size` at (r, c), or EMPTY."""
     for s in range(top_size - 1, -1, -1):
-        if stack[s] != constants.EMPTY:
-            return int(stack[s])
+        owner = int(board[r, c, s])
+        if owner != constants.EMPTY:
+            return owner
     return constants.EMPTY
 
 
-def _max_usable_size(
-    board: np.ndarray,
-    owners: list,
-    sizes: list,
-    reserves: np.ndarray,
-    side: int,
-    target_r: int,
-    target_c: int,
-) -> int:
+def _has_line_fast(owners: list[list[int]], side: int, lines: tuple, win_len: int) -> bool:
+    """Return True if `side` holds `win_len` top pieces in any line."""
+    for line in lines:
+        count = 0
+        for r, c in line:
+            if owners[r][c] == side:
+                count += 1
+            else:
+                break
+        if count == win_len:
+            return True
+    return False
+
+
+def _max_usable_size(board: np.ndarray, owners: list[list[int]], sizes: list[list[int]],
+                     reserves: np.ndarray, side: int, target_r: int, target_c: int,
+                     lines: tuple, win_len: int) -> int:
+    """Return the largest piece size `side` can safely put on (target_r, target_c), or -1."""
     for s in (constants.LARGE, constants.MEDIUM, constants.SMALL):
         if reserves[side, s] > 0:
             return s
@@ -113,20 +176,23 @@ def _max_usable_size(
     opp = 3 - side
     best = -1
     orig_target_owner = owners[target_r][target_c]
+    n = constants.BOARD_SIZE
 
-    for r in range(constants.BOARD_SIZE):
-        for c in range(constants.BOARD_SIZE):
-            if (r, c) == (target_r, target_c) or owners[r][c] != side:
+    for r in range(n):
+        row_owners = owners[r]
+        row_sizes = sizes[r]
+        for c in range(n):
+            if (r == target_r and c == target_c) or row_owners[c] != side:
                 continue
-            s = sizes[r][c]
+            s = row_sizes[c]
             if s <= best:
                 continue
 
-            orig_src_owner = owners[r][c]
-            owners[r][c] = _under_owner(board, r, c, s)
+            orig_src_owner = row_owners[c]
+            row_owners[c] = _under_owner(board, r, c, s)
             owners[target_r][target_c] = side
-            safe = not _has_line(owners, opp)
-            owners[r][c] = orig_src_owner
+            safe = not _has_line_fast(owners, opp, lines, win_len)
+            row_owners[c] = orig_src_owner
             owners[target_r][target_c] = orig_target_owner
 
             if safe:
@@ -136,20 +202,13 @@ def _max_usable_size(
     return best
 
 
-def _side_features(
-    board: np.ndarray,
-    owners: list,
-    sizes: list,
-    reserves: np.ndarray,
-    side: int,
-    lines: tuple,
-    win_len: int,
-) -> tuple[int, int]:
+def _line_and_threat_score(board: np.ndarray, owners: list[list[int]], sizes: list[list[int]],
+                           reserves: np.ndarray, side: int, lines: tuple, win_len: int) -> int:
+    """Options 1 & 2: Compute weighted line progress and immediate threat score for `side`."""
     opp = 3 - side
     weights = LINE_WEIGHTS[win_len]
-    line_score = 0
-    threat_score = 0
-    threat_targets = set()  #v12: Arons fork fix
+    score = 0
+    threat_targets = set()  #v12: Arons fork fix, kept in v13
 
     for line in lines:
         my_count = 0
@@ -173,54 +232,174 @@ def _side_features(
             continue
 
         if opp_count == 0 and my_count < win_len:
-            line_score += weights[my_count]
+            score += weights[my_count]
 
         if my_count == win_len - 1 and open_cell is not None:
             tr, tc = open_cell
             target_size = sizes[tr][tc]
             if target_size < constants.LARGE:
-                my_max = _max_usable_size(board, owners, sizes, reserves, side, tr, tc)
+                my_max = _max_usable_size(board, owners, sizes, reserves, side, tr, tc, lines, win_len)
                 if my_max > target_size:
                     threat_targets.add((tr, tc))
-                    threat_score += THREAT_WEIGHT
+                    score += THREAT_WEIGHT
                     if my_max == constants.LARGE:
-                        opp_max = _max_usable_size(
-                            board, owners, sizes, reserves, opp, tr, tc
-                        )
+                        opp_max = _max_usable_size(board, owners, sizes, reserves, opp, tr, tc, lines, win_len)
                         if opp_max < constants.LARGE:
-                            threat_score += UNSTOPPABLE_BONUS
+                            score += UNSTOPPABLE_BONUS
 
     if len(threat_targets) >= 2:
-        threat_score += FORK_BONUS
+        score += FORK_BONUS
 
-    return line_score, threat_score
+    return score
 
 
-def evaluate(
-    board: np.ndarray,
-    reserves: np.ndarray,
-    player: int,
-    opponent: int,
-    turn_player: int,
-    tops: tuple[list, list] | None = None,
-) -> int:
+def _pinned_piece_penalty(board: np.ndarray, owners: list[list[int]], sizes: list[list[int]],
+                          side: int, cell_lines: list[list[tuple]], win_len: int) -> int:
+    """Option 4: Penalize top pieces whose lifting uncovers dangerous opponent lines."""
+    opp = 3 - side
+    penalty = 0
+    n = constants.BOARD_SIZE
+
+    for r in range(n):
+        for c in range(n):
+            if owners[r][c] != side:
+                continue
+            under = _under_owner(board, r, c, sizes[r][c])
+            if under != opp:
+                continue
+
+            owners[r][c] = opp
+            for line in cell_lines[r][c]:
+                opp_count = 0
+                my_count = 0
+                for lr, lc in line:
+                    o = owners[lr][lc]
+                    if o == opp:
+                        opp_count += 1
+                    elif o == side:
+                        my_count += 1
+                if opp_count == win_len:
+                    penalty += HARD_PIN_PENALTY
+                elif my_count == 0:
+                    if opp_count == win_len - 1:
+                        penalty += SOFT_PIN_PENALTY
+                    elif GUARD_PIN_PENALTY > 0 and opp_count == win_len - 2:
+                        penalty += GUARD_PIN_PENALTY
+            owners[r][c] = side
+
+    return penalty
+
+
+def evaluate(board: np.ndarray, reserves: np.ndarray, player: int, opponent: int,
+             turn_player: int, square_weights: list[list[int]],
+             cell_lines: list[list[tuple]], removed_size: int) -> int:
+    """Zero-allocation symmetric heuristic evaluation combining Options 1-5."""
     win_len = constants.WIN_LENGTH
     lines = LINES[win_len]
-    owners, sizes = tops if tops is not None else _tops(board)
+    n = constants.BOARD_SIZE
 
-    my_lines, my_threats = _side_features(
-        board, owners, sizes, reserves, player, lines, win_len
-    )
-    opp_lines, opp_threats = _side_features(
-        board, owners, sizes, reserves, opponent, lines, win_len
-    )
+    owners = [[constants.EMPTY] * n for _ in range(n)]
+    sizes = [[-1] * n for _ in range(n)]
 
-    if turn_player == player and my_threats > 0:
-        my_threats += TURN_THREAT_BONUS
-    elif turn_player == opponent and opp_threats > 0:
-        opp_threats += TURN_THREAT_BONUS
+    p1_has_med = int(reserves[1, constants.MEDIUM]) > 0
+    p1_has_large = int(reserves[1, constants.LARGE]) > 0
+    p2_has_med = int(reserves[2, constants.MEDIUM]) > 0
+    p2_has_large = int(reserves[2, constants.LARGE]) > 0
 
-    return (my_lines + my_threats) - (opp_lines + opp_threats)
+    # Single board pass: extract top view, buried pieces, and positional control.
+    p1_buried = 0
+    p2_buried = 0
+    p1_pos = 0
+    p2_pos = 0
+
+    for r in range(n):
+        for c in range(n):
+            s0 = int(board[r, c, 0])
+            if s0 == constants.OBSTACLE:
+                owners[r][c] = constants.OBSTACLE
+                continue
+            s1 = int(board[r, c, 1])
+            s2 = int(board[r, c, 2])
+
+            if s2 != constants.EMPTY:
+                top_o, top_s = s2, 2
+            elif s1 != constants.EMPTY:
+                top_o, top_s = s1, 1
+            elif s0 != constants.EMPTY:
+                top_o, top_s = s0, 0
+            else:
+                continue
+
+            owners[r][c] = top_o
+            sizes[r][c] = top_s
+            sq_w = square_weights[r][c]
+
+            if top_o == 1:
+                p1_pos += sq_w
+                if top_s == 2:
+                    p1_has_large = True
+                elif top_s == 1:
+                    p1_has_med = True
+                if s1 == 2:
+                    p2_buried += BURIED_PIECE_PENALTY[1]
+                if s0 == 2:
+                    p2_buried += BURIED_PIECE_PENALTY[0]
+            else:
+                p2_pos += sq_w
+                if top_s == 2:
+                    p2_has_large = True
+                elif top_s == 1:
+                    p2_has_med = True
+                if s1 == 1:
+                    p1_buried += BURIED_PIECE_PENALTY[1]
+                if s0 == 1:
+                    p1_buried += BURIED_PIECE_PENALTY[0]
+
+    # Second quick pass over top pieces for material & vulnerability now that availability is known.
+    p1_mat = 0
+    p2_mat = 0
+    for r in range(n):
+        for c in range(n):
+            top_o = owners[r][c]
+            if top_o != 1 and top_o != 2:
+                continue
+            top_s = sizes[r][c]
+            val = TOP_PIECE_WEIGHTS[top_s]
+            if top_s == removed_size:
+                val += SCARCE_TOP_BONUS[top_s]
+            if top_o == 1:
+                if (top_s == 0 and (p2_has_med or p2_has_large)) or (top_s == 1 and p2_has_large):
+                    val -= VULNERABLE_PENALTY
+                p1_mat += val
+            else:
+                if (top_s == 0 and (p1_has_med or p1_has_large)) or (top_s == 1 and p1_has_large):
+                    val -= VULNERABLE_PENALTY
+                p2_mat += val
+
+    # Reserve material terms.
+    large_res_w = RESERVE_LARGE_WEIGHT + (SCARCE_LARGE_BONUS if removed_size == constants.LARGE else 0)
+    p1_res = int(reserves[1, constants.LARGE]) * large_res_w + int(reserves[1, constants.MEDIUM]) * RESERVE_MEDIUM_WEIGHT
+    p2_res = int(reserves[2, constants.LARGE]) * large_res_w + int(reserves[2, constants.MEDIUM]) * RESERVE_MEDIUM_WEIGHT
+
+    if player == 1:
+        my_sec = (p1_mat + p1_res - p1_buried) + POSITION_WEIGHT * p1_pos
+        opp_sec = (p2_mat + p2_res - p2_buried) + POSITION_WEIGHT * p2_pos
+    else:
+        my_sec = (p2_mat + p2_res - p2_buried) + POSITION_WEIGHT * p2_pos
+        opp_sec = (p1_mat + p1_res - p1_buried) + POSITION_WEIGHT * p1_pos
+
+    my_pri = _line_and_threat_score(board, owners, sizes, reserves, player, lines, win_len)
+    opp_pri = _line_and_threat_score(board, owners, sizes, reserves, opponent, lines, win_len)
+
+    if turn_player == player and my_pri >= THREAT_WEIGHT:
+        my_pri += TURN_THREAT_BONUS
+    elif turn_player == opponent and opp_pri >= THREAT_WEIGHT:
+        opp_pri += TURN_THREAT_BONUS
+
+    my_pin = _pinned_piece_penalty(board, owners, sizes, player, cell_lines, win_len)
+    opp_pin = _pinned_piece_penalty(board, owners, sizes, opponent, cell_lines, win_len)
+
+    return (my_pri + my_sec - my_pin) - (opp_pri + opp_sec - opp_pin)
 
 #v6: from Ethanlines 351-366
 #replaces our old _after_move so moves are now made in place and undone after,
@@ -258,6 +437,10 @@ class StudentAgent(Agent):
         self._tt: dict[bytes, tuple[int, int, int, Move | None]] = {}
         # fmt: on
         self._eval_cache: dict[bytes, int] = {} #v8: evaluator cache
+        #v13: from Ethan lines 386-388, per-game evaluator setup (filled on the first call)
+        self._square_weights: list[list[int]] | None = None
+        self._cell_lines: list[list[tuple]] | None = None
+        self._removed_size: int | None = None
 
     #returns the move the agent will play. Only called once per turn
     #board/reserves: copies of curr position
@@ -278,6 +461,7 @@ class StudentAgent(Agent):
         self._history = {}
         self._tt = {} #v7: reset table between each turn
 
+        self._game_setup(board, reserves, player) #v13
         #safety fallback
         moves = get_valid_moves(board, reserves, player) #every legal move in the helpers default order
         committed_move = moves[0] #move we play if nothing better is found (this will basically never happen at depth 1 though)
@@ -502,13 +686,25 @@ class StudentAgent(Agent):
         key = state_key(board, reserves, player_to_move) + bytes([root_player])
         score = self._eval_cache.get(key)
         if score is None:
-            score = evaluate(
-                board, reserves, root_player, 3 - root_player, player_to_move, tops
+            if self._square_weights is None: #v13: only when _evaluate is called without step() (tests, bench)
+                self._game_setup(board, reserves, root_player)
+            score = evaluate( #v13: Ethans evaluator builds its own top view, tops not used
+                board, reserves, root_player, 3 - root_player, player_to_move,
+                self._square_weights, self._cell_lines, self._removed_size,
             )
             if len(self._eval_cache) >= MAX_EVAL_CACHE: #full: start over
                 self._eval_cache.clear()
             self._eval_cache[key] = score
         return score
+
+    #v13: from Ethan lines 548-553, square weights, lines per cell and removed size are fixed for the whole game
+    def _game_setup(self, board: np.ndarray, reserves: np.ndarray, player: int) -> None:
+        lines = LINES[constants.WIN_LENGTH]
+        if self._square_weights is None:
+            self._square_weights = _compute_square_weights(board, lines)
+            self._cell_lines = _compute_cell_lines(board, lines)
+        if self._removed_size is None:
+            self._removed_size = _find_removed_size(board, reserves, player)
 
     def _check_time(self) -> None:
         if time.perf_counter() >= self._deadline:
