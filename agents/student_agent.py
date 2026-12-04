@@ -55,6 +55,7 @@ TT_UPPER = 2
 
 
 MAX_EVAL_CACHE = 200_000 #v8: limit on remembered evaluator scores, gets wiped when full
+REPETITION_PENALTY = 45 #v17: from Ethan line 44
 
 #Exception class to abandon search from within the recursion when time runs out
 class SearchTimeout(Exception):
@@ -166,15 +167,17 @@ def _max_usable_size(board: np.ndarray, owners: list[list[int]], sizes: list[lis
                      reserves: np.ndarray, side: int, target_r: int, target_c: int,
                      lines: tuple, win_len: int) -> int:
     """Return the largest piece size `side` can safely put on (target_r, target_c), or -1."""
+    #v18: eval fix, before it returned the biggest reserve piece right away and never looked at board pieces,
+    #now the biggest reserve piece is the starting point and board pieces can still beat it
+    best = -1
     for s in (constants.LARGE, constants.MEDIUM, constants.SMALL):
         if reserves[side, s] > 0:
-            return s
-
-    if not constants.ALLOW_MOVES:
-        return -1
+            best = s
+            break
+    if best == constants.LARGE or not constants.ALLOW_MOVES:
+        return best
 
     opp = 3 - side
-    best = -1
     orig_target_owner = owners[target_r][target_c]
     n = constants.BOARD_SIZE
 
@@ -202,13 +205,63 @@ def _max_usable_size(board: np.ndarray, owners: list[list[int]], sizes: list[lis
     return best
 
 
+#v18: eval fix, largest piece size that really wins on (target_r, target_c) with one move, or -1
+#a board piece only counts if after moving it the side has the whole line and the opponent has none
+#so lifting a piece out of the same line no longer counts as a threat
+def _max_winning_size(board: np.ndarray, owners: list[list[int]], sizes: list[list[int]],
+                      reserves: np.ndarray, side: int, target_r: int, target_c: int,
+                      lines: tuple, win_len: int) -> int:
+    top = sizes[target_r][target_c]
+    best = -1
+    for s in (constants.LARGE, constants.MEDIUM, constants.SMALL):
+        if reserves[side, s] > 0:
+            if s > top:
+                best = s  #placing from the reserve uncovers nothing and the other 3 squares are already ours
+            break
+    if best == constants.LARGE or not constants.ALLOW_MOVES:
+        return best
+
+    opp = 3 - side
+    orig_target_owner = owners[target_r][target_c]
+    n = constants.BOARD_SIZE
+    for r in range(n):
+        for c in range(n):
+            if (r == target_r and c == target_c) or owners[r][c] != side:
+                continue
+            s = sizes[r][c]
+            if s <= best or s <= top:
+                continue
+            owners[r][c] = _under_owner(board, r, c, s)
+            owners[target_r][target_c] = side
+            wins = not _has_line_fast(owners, opp, lines, win_len) and _has_line_fast(owners, side, lines, win_len)
+            owners[r][c] = side
+            owners[target_r][target_c] = orig_target_owner
+            if wins:
+                best = s
+                if best == constants.LARGE:
+                    return best
+    return best
+
+
+#v18 eval fix, the defender can also stop a threat by covering one of the attackers 3 line pieces with a bigger piece, not only by blocking the open square
+def _can_cover_line_piece(board: np.ndarray, owners: list[list[int]], sizes: list[list[int]],
+                          reserves: np.ndarray, defender: int, line: tuple, target_r: int, target_c: int,
+                          lines: tuple, win_len: int) -> bool:
+    for r, c in line:
+        if (r == target_r and c == target_c) or sizes[r][c] >= constants.LARGE:
+            continue
+        if _max_usable_size(board, owners, sizes, reserves, defender, r, c, lines, win_len) > sizes[r][c]:
+            return True
+    return False
+
+
 def _line_and_threat_score(board: np.ndarray, owners: list[list[int]], sizes: list[list[int]],
                            reserves: np.ndarray, side: int, lines: tuple, win_len: int) -> int:
     """Options 1 & 2: Compute weighted line progress and immediate threat score for `side`."""
     opp = 3 - side
     weights = LINE_WEIGHTS[win_len]
     score = 0
-    threat_targets = set()  #v12: Arons fork fix, kept in v13
+    threat_targets = set()  #v12: Arons fork fix
 
     for line in lines:
         my_count = 0
@@ -238,13 +291,14 @@ def _line_and_threat_score(board: np.ndarray, owners: list[list[int]], sizes: li
             tr, tc = open_cell
             target_size = sizes[tr][tc]
             if target_size < constants.LARGE:
-                my_max = _max_usable_size(board, owners, sizes, reserves, side, tr, tc, lines, win_len)
+                my_max = _max_winning_size(board, owners, sizes, reserves, side, tr, tc, lines, win_len) #v18:fix, was _max_usable_size
                 if my_max > target_size:
                     threat_targets.add((tr, tc))
                     score += THREAT_WEIGHT
                     if my_max == constants.LARGE:
                         opp_max = _max_usable_size(board, owners, sizes, reserves, opp, tr, tc, lines, win_len)
-                        if opp_max < constants.LARGE:
+                        if opp_max < constants.LARGE and not _can_cover_line_piece(
+                                board, owners, sizes, reserves, opp, line, tr, tc, lines, win_len):  #v18, eval fix
                             score += UNSTOPPABLE_BONUS
 
     if len(threat_targets) >= 2:
@@ -401,6 +455,52 @@ def evaluate(board: np.ndarray, reserves: np.ndarray, player: int, opponent: int
 
     return (my_pri + my_sec - my_pin) - (opp_pri + opp_sec - opp_pin)
 
+#v15: exact check if side can win with one move follows the game rules not the evaluators threat code Only the open 4th square of a line where side already has 3 tops can win
+def _can_win_now(board: np.ndarray, owners: list, sizes: list, reserves: np.ndarray, side: int) -> bool:
+    targets = set()
+    for line in LINES[constants.WIN_LENGTH]:
+        mine = 0
+        open_cell = None
+        for r, c in line:
+            o = owners[r][c]
+            if o == side:
+                mine += 1
+            elif o == constants.OBSTACLE:
+                break
+            else:
+                open_cell = (r, c)
+        else:
+            if mine == constants.WIN_LENGTH - 1:
+                targets.add(open_cell)
+    if not targets:
+        return False
+    biggest_reserve = max(
+        (s for s in (constants.SMALL, constants.MEDIUM, constants.LARGE) if reserves[side, s] > 0),
+        default=-1,
+    )
+    opp = 3 - side
+    for tr, tc in targets:
+        top = sizes[tr][tc]
+        if biggest_reserve > top: #reserve piece never uncovers anything so its a win
+            return True
+        if not constants.ALLOW_MOVES:
+            continue
+        target_owner = owners[tr][tc]
+        for r in range(constants.BOARD_SIZE):
+            for c in range(constants.BOARD_SIZE):
+                if owners[r][c] != side or sizes[r][c] <= top or (r == tr and c == tc):
+                    continue
+                #try lifting this piece onto the target if it uncovers an opponent line the opponent wins
+                owners[r][c] = _under_owner(board, r, c, sizes[r][c])
+                owners[tr][tc] = side
+                wins = not _has_line(owners, opp) and _has_line(owners, side)
+                owners[r][c] = side
+                owners[tr][tc] = target_owner
+                if wins:
+                    return True
+    return False
+
+
 #v6: from Ethanlines 351-366
 #replaces our old _after_move so moves are now made in place and undone after,
 #used in _search_root and _minimax
@@ -433,10 +533,10 @@ class StudentAgent(Agent):
         self._killers: list[tuple[Move, ...]] = [()] * (constants.MAX_PLIES + 1) #v5 change: one slot per possible depth below root, each with at most 2 moves (most recent moves to cause cutoff at depth corresponding to index)
         self._history: dict[tuple[int, Move], int] = {} #v5 change: score per player/move, grows by depth*depth every time that move caused a cutoff
         #v7: from Ethan the transposition table/position key (depth, kind, score, best move)
-        # fmt: off
         self._tt: dict[bytes, tuple[int, int, int, Move | None]] = {}
-        # fmt: on
         self._eval_cache: dict[bytes, int] = {} #v8: evaluator cache
+        self._partial_best: Move | None = None #v16: best fully searched root move of the unfinished depth
+        self._seen_states: set[bytes] = set() #v17: from Ethan line 391, positions we already had on our turn this game
         #v13: from Ethan lines 386-388, per-game evaluator setup (filled on the first call)
         self._square_weights: list[list[int]] | None = None
         self._cell_lines: list[list[tuple]] | None = None
@@ -459,9 +559,10 @@ class StudentAgent(Agent):
         #v5: wipe killers/history from previous turn
         self._killers = [()] * (constants.MAX_PLIES + 1)
         self._history = {}
-        self._tt = {} #v7: reset table between each turn
+        #v14: table is no longer reset between turns so repeated positions reuse old results
 
         self._game_setup(board, reserves, player) #v13
+        self._seen_states.add(state_key(board, reserves, player)) #v17: from Ethan line 555
         #safety fallback
         moves = get_valid_moves(board, reserves, player) #every legal move in the helpers default order
         committed_move = moves[0] #move we play if nothing better is found (this will basically never happen at depth 1 though)
@@ -474,7 +575,11 @@ class StudentAgent(Agent):
                     board, reserves, player, opponent, ordered_moves, depth, ply
                 )
             except SearchTimeout: #if time runs out mid search _check_time() raises SearchTimeout within recursion
-                break #unfinished search on that depth is thrown away
+                #v16: the unfinished depth is only used if it fully searched the previous best (always tried first)
+                #and then found a move that scored strictly better, otherwise its thrown away like before
+                if self._partial_best is not None and self._partial_best != ordered_moves[0]:
+                    committed_move = self._partial_best
+                break
             committed_move = move #committed move is best move of last fully searched depth
             if abs(score) > WIN_SCORE - 1000: #v9: from Ethan line 600, forced win or loss, we dont need to search deeper
                 break
@@ -494,6 +599,7 @@ class StudentAgent(Agent):
     ) -> tuple[Move, float]:
         best_move = moves[0] #placeholder
         best_score = -math.inf #will be replaced by first move found
+        self._partial_best = None #v16: best move among the moves fully searched so far at this depth
         for move in moves: #try our options of legal moves in the order provided by step()
             self._check_time() #make sure deadline not exceeded
             #v6: Ethans root loop, kept my names and minmax function
@@ -514,6 +620,7 @@ class StudentAgent(Agent):
                 _undo_move(board, reserves, player, move)
             if score > best_score:
                 best_move, best_score = move, score
+            self._partial_best = best_move #v16
         self._check_time()
         return best_move, best_score
 
@@ -549,13 +656,19 @@ class StudentAgent(Agent):
                 return 0
             if depth == 0 and not _can_move(*tops, reserves, player_to_move):
                 return -WIN_SCORE + ply if player_to_move == root_player else WIN_SCORE - ply #v9: by distance
+            #v15: side to move can win with its next move, so score it as that win (one ply later) instead of a threat bonus
+            if depth == 0 and _can_win_now(board, *tops, reserves, player_to_move):
+                return WIN_SCORE - (ply + 1) if player_to_move == root_player else -WIN_SCORE + (ply + 1)
         if depth == 0:
             return self._evaluate(board, reserves, player_to_move, root_player, tops)
 
         key = state_key(board, reserves, player_to_move)#v7: the positions key for the table
         
         #v10: small fix, added the move number to the key
-        key += bytes([ply]) #reasoning is bc the same move near the 100 move draw limit is not worth the same as say the same move within the first 1o moves for example
+        #v14: only when the search below can reach the 100 move limit, thats the only place the move number changes the score
+        near_cap = ply + depth >= constants.MAX_PLIES
+        if near_cap:
+            key += bytes([ply]) #reasoning is bc the same move near the 100 move draw limit is not worth the same as say the same move within the first 1o moves for example
         #score from earlier in the game is never reused near the 100 move limit
 
         #save the original alpha-beta window bc its needed at the end of the function
@@ -568,7 +681,7 @@ class StudentAgent(Agent):
         entry = self._tt.get(key) #equals none if we never searched the position
         if entry is not None:
             tt_depth, tt_flag, tt_score, tt_move = entry #depth searched, exact or only at least/at most, the actual score, best move
-            if tt_depth >= depth:
+            if tt_depth >= depth and (near_cap or ply + tt_depth < constants.MAX_PLIES): #v14: stored search must not have been able to reach the limit from here
                 # Normalize stored mate distances back to current ply.
                 if tt_score > WIN_SCORE - 1000:
                     tt_score -= ply
@@ -588,7 +701,7 @@ class StudentAgent(Agent):
         moves = get_valid_moves(board, reserves, player_to_move)
         if not moves:
             if constants.ALLOW_MOVES:
-                return -WIN_SCORE + ply if player_to_move == root_player else WIN_SCORE - ply #v9: adapted from Ethan, line 474, by distance
+                return -WIN_SCORE + ply if player_to_move == root_player else WIN_SCORE - ply #v9: from Ethan line 474
             return self._minimax(
                 board,
                 reserves,
@@ -686,7 +799,7 @@ class StudentAgent(Agent):
         key = state_key(board, reserves, player_to_move) + bytes([root_player])
         score = self._eval_cache.get(key)
         if score is None:
-            if self._square_weights is None: #v13: only when _evaluate is called without step() (tests, bench)
+            if self._square_weights is None: #v13: only when _evaluate is called without step()
                 self._game_setup(board, reserves, root_player)
             score = evaluate( #v13: Ethans evaluator builds its own top view, tops not used
                 board, reserves, root_player, 3 - root_player, player_to_move,
@@ -695,6 +808,12 @@ class StudentAgent(Agent):
             if len(self._eval_cache) >= MAX_EVAL_CACHE: #full: start over
                 self._eval_cache.clear()
             self._eval_cache[key] = score
+        #v17: from Ethan lines 464-468, a position we already had this game gets pulled 45 toward 0 (done after the cache so the cache doesnt depend on the game history)
+        if key[:-1] in self._seen_states:
+            if score > 0:
+                score -= REPETITION_PENALTY
+            elif score < 0:
+                score += REPETITION_PENALTY
         return score
 
     #v13: from Ethan lines 548-553, square weights, lines per cell and removed size are fixed for the whole game
