@@ -1,13 +1,11 @@
-<<<<<<< HEAD
 - name: "Ethan Thomas"
   mcgill_id: "261155553"
   email: "ethan.thomas@mail.mcgill.ca"
-=======
-- name: "Your full name as it appears on your transcript"
-  mcgill_id: "Your McGill ID"
-  email: "email@mail.mcgill.ca"
->>>>>>> origin/main
 
-- name: "Your full name as it appears on your transcript"
-  mcgill_id: "Your McGill ID"
-  email: "email@mail.mcgill.ca"
+- name: "Alex Touchette"
+  mcgill_id: "261284513"
+  email: "alex.touchette@mail.mcgill.ca"
+
+- name: "Aron Widman"
+  mcgill_id: "261121018"
+  email: "aron.widman@mail.mcgill.ca"
