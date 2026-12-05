@@ -45,7 +45,7 @@ GUARD_PIN_PENALTY = 0
 # Option 5: Positional square weights
 POSITION_WEIGHT = 2
 WIN_SCORE = 1_000_000 #score for win/loss position, needs to be larger than anything the evaluator can give
-TIME_MARGIN_SECONDS = 0.30 #stop searching at 1.70 secs
+TIME_MARGIN_SECONDS = 0.15 #stop searching at 1.85 secs
 
 #v7: from Ethan line 45-48 (table size cap and the 3 kinds of stored score)
 MAX_TT_SIZE = 150_000
