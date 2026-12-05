@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Only the starter code is tracked: everything is ignored, then the files below are let back in.
 # To commit a new file of your own, add a line "!/<path>" below, or use: git add -f <path>
 
@@ -28,37 +27,3 @@
 !/agents/student_agent.py
 
 !/game_rules.txt
-=======
-# Python environments and generated files
-.venv/
-venv/
-env/
-env_name/
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-
-# Local credentials (example configuration can be shared)
-.env
-.env.*
-!.env.example
-!.env.sample
-
-# Tool caches and coverage reports
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-.coverage.*
-htmlcov/
-
-# Local editor and operating system files
-.idea/
-.vscode/
-.DS_Store
-
-# Generated logs
-*.log
->>>>>>> origin/main
